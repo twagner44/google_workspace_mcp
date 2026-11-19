@@ -96,6 +96,10 @@ class UserInputError(Exception):
     pass
 
 
+class FileOutsideAllowedDirectories(ValueError):
+    """An existing, non-sensitive local path is outside the configured read roots."""
+
+
 def _coerce_json_str_to_type(v: Any, expected_type: type) -> Any:
     """Coerce a JSON-encoded string to a specific container type."""
     if not isinstance(v, str):
@@ -385,7 +389,7 @@ def validate_file_path(file_path: str) -> Path:
         except ValueError:
             continue
 
-    raise ValueError(
+    raise FileOutsideAllowedDirectories(
         f"Access to '{resolved_str}' is not allowed: "
         f"path is outside permitted directories ({', '.join(str(d) for d in allowed_dirs)}). "
         "Set ALLOWED_FILE_DIRS to adjust."

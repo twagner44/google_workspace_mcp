@@ -55,6 +55,7 @@ from core.utils import (
     extract_office_xml_text,
     extract_pdf_text,
     handle_http_errors,
+    FileOutsideAllowedDirectories,
     validate_file_path,
 )
 from core.server import server
@@ -953,7 +954,7 @@ async def create_drive_file(
         content (Optional[str]): If provided, the content to write to the file.
         folder_id (str): The ID of the parent folder. Defaults to 'root'. For shared drives, this must be a folder ID within the shared drive.
         mime_type (Optional[str]): The MIME type of the file. Defaults to 'text/plain'; required with return_upload_url.
-        fileUrl (Optional[str]): If provided, fetches the file content from this URL. Supports http:// and https://; file:// only where local file access is enabled. Where it is disabled, files on the caller's machine go through an upload URL instead (see the upload-URL parameter, if offered).
+        fileUrl (Optional[str]): Fetches file content from an http:// or https:// URL. Use file:// only where local file access is enabled, and only for files in permitted directories on the MCP server, such as its managed attachment directory (default ~/.workspace-mcp/attachments, or WORKSPACE_ATTACHMENT_DIR if configured). For new files, write directly to a permitted directory when possible. If local access is disabled, ask for an upload URL instead (if offered).
         base64_content (Optional[str]): Standard base64-encoded file bytes.
         content_mime_type (Optional[str]): MIME type for base64_content uploads.
         base64_sha256 (Optional[str]): Expected SHA-256 of decoded base64_content. Recommended for binary payload integrity checks.
@@ -1130,6 +1131,13 @@ async def create_drive_file(
             # Validate path safety and verify file exists
             try:
                 path_obj = validate_file_path(file_path)
+            except FileOutsideAllowedDirectories:
+                raise UserInputError(
+                    "Local file could not be accessed: it is outside the MCP server's permitted directories. "
+                    "For a file approved for this upload, use a copy in a permitted directory on the server, "
+                    "such as its managed attachment directory, and pass that copy's file:// URL. "
+                    "Remove the temporary copy when finished."
+                ) from None
             except (OSError, ValueError) as exc:
                 raise ValueError(
                     f"Local file could not be accessed ({type(exc).__name__})."

@@ -314,6 +314,72 @@ class TestFilePathWorksByDefault:
         assert "Successfully imported" in result
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["outside", "staged", "sensitive", "missing"])
+async def test_create_drive_file_local_path_guidance(source, tmp_path, monkeypatch, caplog):
+    """The tool accepts staged files without relaxing path checks."""
+    from auth import service_decorator
+    from core.server import server
+
+    monkeypatch.delenv("WORKSPACE_MCP_DISABLE_LOCAL_FILES", raising=False)
+    monkeypatch.delenv("ALLOWED_FILE_DIRS", raising=False)
+    staging = tmp_path / "managed"
+    staging.mkdir()
+    monkeypatch.setattr("core.attachment_storage.STORAGE_DIR", staging)
+    paths = {
+        "outside": tmp_path / "private-fixture.pdf",
+        "staged": staging / "approved report.pdf",
+        "sensitive": staging / ".env",
+        "missing": staging / "missing-private-fixture.pdf",
+    }
+    path = paths[source]
+    data = b"synthetic upload fixture"
+    if source != "missing":
+        path.write_bytes(data)
+    service = Mock()
+    create = service.files().create
+    create.return_value.execute.return_value = {"id": "test", "name": "report.pdf"}
+    with (
+        patch("core.utils.is_stateless_mode", return_value=False),
+        patch("gdrive.drive_tools.resolve_folder_id", AsyncMock(return_value="root")),
+        patch.object(
+            service_decorator,
+            "_authenticate_service",
+            AsyncMock(return_value=(service, "user@example.com")),
+        ),
+    ):
+        async with Client(server) as client:
+            result = await client.call_tool(
+                "create_drive_file",
+                {
+                    "user_google_email": "user@example.com",
+                    "file_name": "report.pdf",
+                    "mime_type": "application/pdf",
+                    "fileUrl": path.as_uri(),
+                },
+                raise_on_error=False,
+            )
+
+    if source == "staged":
+        assert not result.is_error, result.content
+        create.assert_called_once()
+        media = create.call_args.kwargs["media_body"]
+        assert media.getbytes(0, len(data)) == data
+        return
+
+    create.assert_not_called()
+    assert result.is_error
+    message = result.content[0].text
+    assert str(path) not in message
+    assert path.name not in message
+    assert str(path) not in caplog.text
+    if source == "outside":
+        assert "outside the MCP server's permitted directories" in message
+        assert "managed attachment directory" in message
+    else:
+        assert "managed attachment directory" not in message
+
+
 class TestUploadUrlHint:
     """With local files off, refusals that a caller can sidestep by asking for an
     upload URL say so. The hint is conditional on the tool offering that route."""
@@ -560,6 +626,7 @@ async def main():
     with patch.object(sd, '_authenticate_service', auth):
         async with Client(server) as client:
             tools = {t.name: t for t in await client.list_tools()}
+            print(tools['create_drive_file'].input_schema['properties']['fileUrl']['description'])
             for name in ('import_to_google_doc', 'import_to_google_slides',
                          'import_to_google_sheets', 'update_drive_file'):
                 advertised = 'file_path' in tools[name].input_schema['properties']
@@ -596,6 +663,11 @@ asyncio.run(main())
         out = _run_subprocess(self.CODE, {})
         for name in self.TOOLS:
             assert f"ADVERTISED:{name}=True" in out
+
+    def test_create_advertises_local_allowlist_before_upload(self):
+        out = _run_subprocess(self.CODE, {})
+        assert "permitted directories on the MCP server" in out
+        assert "~/.workspace-mcp/attachments" in out
 
 
 class TestShippedTextNeverNamesAHiddenParameter:
