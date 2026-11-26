@@ -350,3 +350,109 @@ async def test_thread_batch_failure_does_not_restart_exhausted_retries(monkeypat
 
     assert "⚠️ Thread thread-1" in result
     assert attempts == 4
+
+
+@pytest.mark.asyncio
+async def test_metadata_quota_delay_partial_transport_and_permanent_failure(monkeypatch):
+    from collections import Counter
+    from httplib2 import Response
+
+    successes = Counter()
+    sleeps = []
+    quota = HttpError(Response({"status": "403", "retry-after": "7"}),
+                      b'{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}')
+    denied = HttpError(Response({"status": "403"}), b'{"error":{"message":"forbidden"}}')
+
+    class Interrupted(_FakeBatch):
+        def execute(self):
+            for mid, request in self._requests[:3]:
+                try:
+                    self._callback(mid, request.execute(), None)
+                except HttpError as error:
+                    self._callback(mid, None, error)
+            raise ConnectionError("fixture batch interrupted after three callbacks")
+
+    async def sleep(delay):
+        sleeps.append(delay)
+
+    def get(**kwargs):
+        mid = kwargs["id"]
+        def execute():
+            successes[mid] += 1
+            if mid == "throttled" and successes[mid] == 1:
+                raise quota
+            if mid == "denied":
+                raise denied
+            return _message_response(mid)
+        return Mock(execute=execute)
+
+    service = Mock()
+    service.users().messages().get.side_effect = get
+    service.new_batch_http_request.side_effect = Interrupted
+    monkeypatch.setattr("asyncio.sleep", sleep)
+    result = await _unwrap(get_gmail_messages_content_batch)(
+        service=service, message_ids=["ok", "throttled", "denied", "no-callback"],
+        format="metadata", user_google_email="user@example.com",
+    )
+    assert successes == {"ok": 1, "throttled": 2, "denied": 1, "no-callback": 1}
+    assert 7 in sleeps
+    assert "Subject throttled" in result and "Subject no-callback" in result
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_metadata_reads_share_one_ten_message_batch_slot(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    monkeypatch.setenv("WORKSPACE_MCP_CREDENTIALS_DIR", str(tmp_path))
+    active = peak = 0
+    lock = threading.Lock()
+
+    class MeasuringBatch(_FakeBatch):
+        def execute(self):
+            nonlocal active, peak
+            with lock:
+                active += len(self._requests)
+                peak = max(active, peak)
+            try:
+                time.sleep(0.03)
+                super().execute()
+            finally:
+                with lock:
+                    active -= len(self._requests)
+
+    def mailbox():
+        service = Mock()
+        service.new_batch_http_request.side_effect = MeasuringBatch
+        service.users().messages().get.side_effect = lambda **kw: Mock(
+            execute=lambda: _message_response(kw["id"])
+        )
+        return service
+
+    async def read():
+        return await _unwrap(get_gmail_messages_content_batch)(
+            service=mailbox(), user_google_email="user@example.com",
+            message_ids=[f"msg-{n}" for n in range(18)], format="metadata",
+        )
+
+    results = await asyncio.gather(read(), read())
+    assert all("Retrieved 18 messages" in result for result in results)
+    assert peak == 10
+
+
+@pytest.mark.asyncio
+async def test_long_retry_after_returns_quota_error_without_retry(monkeypatch):
+    from unittest.mock import AsyncMock
+    from httplib2 import Response
+    from gmail.gmail_helpers import _fetch_with_retry
+
+    quota = HttpError(Response({"status": "429", "retry-after": "3600"}), b"{}")
+    request = Mock()
+    request.execute.side_effect = quota
+    sleep = AsyncMock()
+    monkeypatch.setattr("asyncio.sleep", sleep)
+    _, _, error = await _fetch_with_retry(lambda: request, "one", "message", "test")
+    assert error is quota
+    request.execute.assert_called_once()
+    sleep.assert_not_awaited()

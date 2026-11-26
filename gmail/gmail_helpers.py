@@ -300,6 +300,26 @@ def _is_retryable_error(error: Any) -> bool:
     return False
 
 
+GMAIL_MAX_RETRY_WAIT = 60
+
+
+def _gmail_retry_delay(error: Any, minimum: float) -> float:
+    """Retry-After can be a number of seconds or an HTTP date."""
+    headers = getattr(error, "resp", None)
+    if not hasattr(headers, "get"):
+        return minimum
+    value = headers.get("retry-after") or headers.get("Retry-After")
+    if not isinstance(value, str):
+        return minimum
+    try:
+        if value.isascii() and value.isdigit():
+            return max(minimum, int(value))
+        until = parsedate_to_datetime(value)
+        return max(minimum, (until - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return minimum
+
+
 async def _fetch_with_retry(
     build_request: Callable[[], Any],
     item_id: str,
@@ -323,7 +343,9 @@ async def _fetch_with_retry(
             last_error = error
             if not _is_retryable_error(error) or attempt == max_retries:
                 break
-            delay = 2**attempt
+            delay = _gmail_retry_delay(error, 2**attempt)
+            if delay > GMAIL_MAX_RETRY_WAIT:
+                break
             logger.warning(
                 f"[{log_prefix}] Retryable error for {item_label} {item_id} on "
                 f"attempt {attempt + 1}: {error}. Retrying in {delay}s..."

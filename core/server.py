@@ -452,6 +452,15 @@ class SecureFastMCP(FastMCP):
         runtime still resolves the email correctly via the service decorator.
         """
         tools = list(await super().list_tools(run_middleware=run_middleware))
+        # Legacy calls with include_headers still work. New agents explicitly choose bulk_headers.
+        for index, tool in enumerate(tools):
+            if tool.name == "search_gmail_messages":
+                properties = dict(tool.parameters["properties"])
+                properties.pop("include_headers", None)
+                tools[index] = tool.model_copy(update={
+                    "parameters": dict(tool.parameters, properties=properties)
+                })
+                break
         if is_trust_gateway_identity():
             patched = []
             for tool in tools:
@@ -521,7 +530,11 @@ _server_instructions = None
 if USER_GOOGLE_EMAIL and not is_trust_gateway_identity():
     _server_instructions = f"""Connected Google account: {USER_GOOGLE_EMAIL}
 
-When using Google Workspace tools, always use `{USER_GOOGLE_EMAIL}` as the `user_google_email` parameter. Do not ask the user for their email address."""
+When using Google Workspace tools, always use `{USER_GOOGLE_EMAIL}` as the `user_google_email` parameter. Do not ask the user for their email address.
+
+For Gmail discovery, narrow by known sender, subject, label or date. List IDs first.
+For sampling, select IDs across the requested dates, then read only the selected messages.
+Use bulk_headers or read an entire page only when the task requires every record."""
     logger.info(f"Server instructions configured for user: {USER_GOOGLE_EMAIL}")
 
 # Branding for the OAuth consent page: FastMCP's OAuth proxy renders the server's

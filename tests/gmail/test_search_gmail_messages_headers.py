@@ -1,12 +1,16 @@
 """Tests for search_gmail_messages header enrichment (include_headers flag)."""
 
+import re
 from unittest.mock import Mock
+from googleapiclient.errors import HttpError
+from httplib2 import Response
 
 import pytest
 
 from gmail.gmail_helpers import GMAIL_METADATA_HEADERS
 from gmail.gmail_tools import (
     GMAIL_SEARCH_HEADER_BATCH_SIZE,
+    get_gmail_messages_content_batch,
     search_gmail_messages,
 )
 
@@ -62,19 +66,27 @@ def _build_service(*, list_response, message_responses=None, batch_factory=None)
 
     service = Mock()
     batches = []
+    service.executed = []
 
     def message_list(**kwargs):
         request = Mock()
-        request.execute.return_value = list_response
+        def execute():
+            service.executed.append(("list", kwargs["maxResults"]))
+            return list_response
+
+        request.execute.side_effect = execute
         return request
 
     def message_get(**kwargs):
         request = Mock()
         response = message_responses[(kwargs["id"], kwargs["format"])]
-        if isinstance(response, Exception):
-            request.execute.side_effect = response
-        else:
-            request.execute.return_value = response
+        def execute():
+            service.executed.append((kwargs["format"], kwargs["id"]))
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        request.execute.side_effect = execute
         return request
 
     def recording_batch_factory(callback):
@@ -120,7 +132,7 @@ async def _run_search(service, **kwargs):
 
 @pytest.mark.asyncio
 async def test_default_output_is_unchanged():
-    """include_headers=False (the default) must produce today's exact format."""
+    """Preserve IDs, links and ordering in the discovery response."""
     service = _build_service(list_response=_list_response(["msg-1", "msg-2"]))
 
     result = await _run_search(service)
@@ -141,8 +153,8 @@ async def test_default_output_is_unchanged():
             "     Thread Link: https://mail.google.com/mail/u/0/#all/thread-msg-2",
             "",
             "💡 USAGE:",
-            "  • Pass the Message IDs **as a list** to get_gmail_messages_content_batch()",
-            "    e.g. get_gmail_messages_content_batch(message_ids=[...])",
+            "  • Select the messages needed for the task. Read only those IDs.",
+            "    get_gmail_messages_content_batch(message_ids=[selected IDs], format='metadata')",
             "  • Pass the Thread IDs to get_gmail_thread_content() (single) or get_gmail_threads_content_batch() (batch)",
         ]
     )
@@ -281,9 +293,7 @@ async def test_transient_batch_failure_recovers_on_retry(monkeypatch):
         request = Mock()
         calls["count"] += 1
         if calls["count"] == 1:
-            request.execute.side_effect = Exception(
-                "429 Too many concurrent requests for user."
-            )
+            request.execute.side_effect = HttpError(Response({"status": "429"}), b"{}")
         else:
             request.execute.return_value = _metadata_response("msg-1")
         return request
@@ -423,3 +433,55 @@ async def test_include_headers_without_label_ids_adds_no_labels_line():
 
     assert "Subject: Example subject" in result
     assert "Labels:" not in result
+
+
+@pytest.mark.asyncio
+async def test_agent_discovery_and_explicit_bulk_on_the_same_500_matches(monkeypatch):
+    """Replay the sent-mail sampling caller with synthetic IDs and identical inputs."""
+    import gmail.gmail_tools as gmail_tools
+
+    monkeypatch.setattr(gmail_tools, "GMAIL_REQUEST_DELAY", 0)
+    ids = [f"synthetic-{index}" for index in range(500)]
+    results = _list_response(ids, next_page_token="next-fixture-page")
+
+    def mailbox():
+        return _build_service(list_response=results, message_responses={
+            (mid, "metadata"): {**_metadata_response(mid), "labelIds": ["SENT"]}
+            for mid in ids
+        })
+
+    search = _unwrap(search_gmail_messages)
+    request = dict(query="in:sent after:2020/01/01 before:2020/02/01",
+                   user_google_email="user@example.com", page_size=500)
+    old = mailbox()
+    await search(service=old, include_headers=True, **request)
+    assert old.executed == [("list", 500)] + [("metadata", mid) for mid in ids]
+    assert len(old.created_batches) == 50
+
+    service = mailbox()
+    discovered = await search(service=service, **request)
+    assert service.executed == [("list", 500)]
+    assert not service.created_batches
+    listed = re.findall(r"^  \d+\. Message ID: (.+)$", discovered, re.M)
+    assert listed == ids
+    assert "next-fixture-page" in discovered
+    chosen = [listed[i] for i in (411, 13, 288, 5, 190, 13)]
+    detail = await _unwrap(get_gmail_messages_content_batch)(
+        service=service, user_google_email=request["user_google_email"],
+        message_ids=chosen, format="metadata",
+    )
+    assert service.executed == [("list", 500)] + [
+        ("metadata", mid) for mid in dict.fromkeys(chosen)
+    ]
+    assert len(service.created_batches) == 1
+    assert detail.count("Labels: SENT") == len(chosen)
+    assert [mid for mid in re.findall(r"#all/(synthetic-\d+)", detail)] == chosen
+
+    # Fresh clients see the intentional bulk mode. Old explicit callers still work.
+    from core.server import server
+    tool = next(t for t in await server.list_tools() if t.name == "search_gmail_messages")
+    assert "bulk_headers" in tool.parameters["properties"]
+    assert "include_headers" not in tool.parameters["properties"]
+    explicit = mailbox()
+    await search(service=explicit, bulk_headers=True, **request)
+    assert explicit.executed == old.executed
